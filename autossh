@@ -195,6 +195,8 @@ VIS_IDX=()
 GROUP_OPEN=()         # per-group 0/1
 GROUP_ENTRY_COUNT=()  # per-group count
 cursor=0
+scroll_offset=0
+TERM_ROWS=24
 old_stty=""
 
 tui_rebuild_visible() {
@@ -253,7 +255,7 @@ tui_draw_row() {
 	local i="$1" is_cursor="$2"
 	local kind="${VIS_KIND[$i]}" idx="${VIS_IDX[$i]}"
 	local prefix gn cnt arrow SERVER IP NAME
-	local row=$((HEADER_ROWS + i + 1))
+	local row=$((HEADER_ROWS + (i - scroll_offset) + 1))
 	# move to row, clear the whole line
 	printf '\033[%d;1H\033[2K' "$row"
 	if [ "$is_cursor" = "1" ]; then prefix='\033[1;36m▶\033[0m '; else prefix='  '; fi
@@ -278,40 +280,95 @@ tui_draw_row() {
 	fi
 }
 
+tui_visible_rows() {
+	local v=$((TERM_ROWS - HEADER_ROWS))
+	[ "$v" -lt 1 ] && v=1
+	echo "$v"
+}
+
+# Clamp cursor into [0, n-1] and scroll_offset so the cursor stays in view.
+tui_ensure_cursor_in_view() {
+	local n=${#VIS_KIND[@]}
+	if [ "$n" -eq 0 ]; then scroll_offset=0; return; fi
+	[ "$cursor" -lt 0 ] && cursor=0
+	[ "$cursor" -ge "$n" ] && cursor=$((n-1))
+	local vr
+	vr=$(tui_visible_rows)
+	if [ "$cursor" -lt "$scroll_offset" ]; then
+		scroll_offset=$cursor
+	elif [ "$cursor" -ge "$((scroll_offset + vr))" ]; then
+		scroll_offset=$((cursor - vr + 1))
+	fi
+	[ "$scroll_offset" -lt 0 ] && scroll_offset=0
+	local max_off=$((n - vr))
+	[ "$max_off" -lt 0 ] && max_off=0
+	[ "$scroll_offset" -gt "$max_off" ] && scroll_offset=$max_off
+}
+
 tui_draw() {
+	HEADER_ROWS=3
+	[ -n "$filter_group" ] && HEADER_ROWS=$((HEADER_ROWS + 1))
+	tui_ensure_cursor_in_view
+
 	# home cursor, clear from cursor to end of screen (no whole-screen flash)
 	printf '\033[H\033[J'
 	printf '\033[1;31m AUTO SSH\033[0m  \033[2m%d hosts in %d groups\033[0m\n' "$TOTAL" "${#ORDERED_ENTRY_GROUPS[@]}"
 	printf ' \033[2mj/k 移动  Enter/Space 展开|登录  A 全部展开|折叠  q/Esc 退出\033[0m\n'
-	HEADER_ROWS=3
 	if [ -n "$filter_group" ]; then
 		printf ' \033[2mfilter: %s\033[0m\n' "$filter_group"
-		HEADER_ROWS=$((HEADER_ROWS + 1))
 	fi
 	printf '\n'
 
-	local n=${#VIS_KIND[@]} i is_cursor
-	for ((i=0; i<n; i++)); do
+	local n=${#VIS_KIND[@]} i is_cursor vr max_i last_row
+	vr=$(tui_visible_rows)
+	max_i=$((scroll_offset + vr))
+	[ "$max_i" -gt "$n" ] && max_i=$n
+	for ((i=scroll_offset; i<max_i; i++)); do
 		if [ "$i" = "$cursor" ]; then is_cursor=1; else is_cursor=0; fi
 		tui_draw_row "$i" "$is_cursor"
-		printf '\n'
 	done
+	# clear any leftover below the last drawn row
+	last_row=$((HEADER_ROWS + (max_i - scroll_offset) + 1))
+	printf '\033[%d;1H\033[J' "$last_row"
+	# place hardware cursor on cursor row
+	if [ "$n" -gt 0 ]; then
+		printf '\033[%d;1H' "$((HEADER_ROWS + (cursor - scroll_offset) + 1))"
+	fi
 }
 
-# Move cursor from $1 (old) to $2 (new) with two-row repaint, no flicker.
+# Move cursor from $1 (old) to $2 (new). If the new row falls outside the
+# current viewport, shift scroll_offset and full-redraw instead of the cheap
+# two-row repaint — otherwise absolute cursor positioning lands on a row the
+# terminal has already scrolled, leaving stale content on screen.
 tui_move_cursor() {
 	local old="$1" new="$2"
 	[ "$old" = "$new" ] && return
+	local vr
+	vr=$(tui_visible_rows)
+	if [ "$new" -lt "$scroll_offset" ]; then
+		scroll_offset=$new
+		tui_draw
+		return
+	fi
+	if [ "$new" -ge "$((scroll_offset + vr))" ]; then
+		scroll_offset=$((new - vr + 1))
+		[ "$scroll_offset" -lt 0 ] && scroll_offset=0
+		tui_draw
+		return
+	fi
 	tui_draw_row "$old" 0
 	tui_draw_row "$new" 1
-	# park hardware cursor off-screen-ish (column 1 of new row is fine)
-	printf '\033[%d;1H' "$((HEADER_ROWS + new + 1))"
+	printf '\033[%d;1H' "$((HEADER_ROWS + (new - scroll_offset) + 1))"
 }
 
 tui_enter() {
 	old_stty=$(stty -g </dev/tty)
 	stty -icanon -echo min 1 time 0 </dev/tty
 	printf '\033[?1049h\033[?25l'
+	local sz
+	sz=$(stty size </dev/tty 2>/dev/null) || sz=""
+	TERM_ROWS=${sz%% *}
+	[ -z "$TERM_ROWS" ] && TERM_ROWS=24
 	trap 'tui_leave; exit 130' INT TERM
 }
 tui_leave() {
@@ -456,9 +513,12 @@ NAME=$(echo     "$server" | awk -F'|' '{print $3}')
 PASS=$(echo     "$server" | awk -F'|' '{print $4}')
 PORT=$(echo     "$server" | awk -F'|' '{print $5}')
 ISBASTION=$(echo "$server" | awk -F'|' '{print $6}')
+SUDOPASS=$(echo "$server" | awk -F'|' '{print $7}')
 [ -z "$PORT" ] && PORT=10022
 
-FILE='/tmp/.login.sh'
+umask 077
+FILE=$(mktemp /tmp/.login.XXXXXX) || exit 1
+trap 'rm -f "$FILE"' EXIT
 
 {
 	echo '#!/usr/bin/expect -f'
@@ -472,11 +532,34 @@ FILE='/tmp/.login.sh'
 
 if [ "$ISBASTION" = "2" ]; then
 	echo "spawn ssh -p$PORT -X -l $NAME -i $PASS $IP" >> "$FILE"
+	{
+		echo 'expect {'
+		echo '    "Are you sure you want to continue connecting" {'
+		echo '        send "yes\r"'
+		echo '        exp_continue'
+		echo '    }'
+		echo '    -re {[\$#] ?$} { }'
+		echo '    timeout { }'
+		echo '}'
+	} >> "$FILE"
+	# 密钥登录后切 root：发送 sudo su -；若配置第 7 字段有 sudo 密码则自动输入，否则由终端手动输入
+	if [ "$arg_a" = "sudo" ] || [ -n "$SUDOPASS" ]; then
+		echo 'send "sudo su -\r"' >> "$FILE"
+		if [ -n "$SUDOPASS" ]; then
+			echo 'expect "password for"' >> "$FILE"
+			# 密码不写入脚本文件，由 expect 从环境变量 AUTOSSH_SUDO_PW 读取
+			echo 'send -- "$env(AUTOSSH_SUDO_PW)\r"' >> "$FILE"
+		fi
+	fi
 else
 	echo "spawn ssh -p$PORT -X -l $NAME $IP" >> "$FILE"
 	if [ -n "$PASS" ]; then
 		{
 			echo 'expect {'
+			echo '    "Are you sure you want to continue connecting" {'
+			echo '        send "yes\r"'
+			echo '        exp_continue'
+			echo '    }'
 			echo '    -re {[\$#] ?$} { }'
 			echo '    "*assword*" {'
 			echo "        send   ${PASS}\\r"
@@ -511,5 +594,5 @@ else
 fi
 
 echo 'interact' >> "$FILE"
-chmod a+x "$FILE"
-"$FILE"
+chmod 700 "$FILE"
+AUTOSSH_SUDO_PW="$SUDOPASS" "$FILE"
