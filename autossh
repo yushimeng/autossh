@@ -516,7 +516,9 @@ ISBASTION=$(echo "$server" | awk -F'|' '{print $6}')
 SUDOPASS=$(echo "$server" | awk -F'|' '{print $7}')
 [ -z "$PORT" ] && PORT=10022
 
-FILE='/tmp/.login.sh'
+umask 077
+FILE=$(mktemp /tmp/.login.XXXXXX) || exit 1
+trap 'rm -f "$FILE"' EXIT
 
 {
 	echo '#!/usr/bin/expect -f'
@@ -545,8 +547,8 @@ if [ "$ISBASTION" = "2" ]; then
 		echo 'send "sudo su -\r"' >> "$FILE"
 		if [ -n "$SUDOPASS" ]; then
 			echo 'expect "password for"' >> "$FILE"
-			ESC_PASS=$(printf '%s' "$SUDOPASS" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\$/\\$/g' -e 's/\[/\\[/g')
-			echo "send -- \"${ESC_PASS}\\r\"" >> "$FILE"
+			# 密码不写入脚本文件，由 expect 从环境变量 AUTOSSH_SUDO_PW 读取
+			echo 'send -- "$env(AUTOSSH_SUDO_PW)\r"' >> "$FILE"
 		fi
 	fi
 else
@@ -592,5 +594,5 @@ else
 fi
 
 echo 'interact' >> "$FILE"
-chmod a+x "$FILE"
-"$FILE"
+chmod 700 "$FILE"
+AUTOSSH_SUDO_PW="$SUDOPASS" "$FILE"
